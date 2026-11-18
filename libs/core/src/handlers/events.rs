@@ -122,6 +122,7 @@ slu_events_declaration! {
     // Sent to a popup widget to hide it and cancel its in-progress trigger (see `DismissWidget`).
     @queued()
     WidgetDismissed as "widget::dismissed",
+    WidgetNativeBlurClose(()) as "widget::native-blur-close",
 
     // Radios
     RadiosChanged(Vec<RadioDevice>) as "radio::changed",

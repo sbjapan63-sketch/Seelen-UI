@@ -1,6 +1,8 @@
 pub mod cli;
 pub mod loader;
 pub mod manager;
+mod native_blur;
+mod native_blur_effect;
 pub mod permissions;
 pub mod popups;
 pub mod task_switcher;
@@ -12,15 +14,18 @@ pub mod window_manager;
 
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use seelen_core::{
     Rect,
     handlers::SeelenEvent,
     resource::{
-        Alignment, ResourceId, WidgetDebugInfo, WidgetId, WidgetInstanceMode, WidgetStatus,
-        WidgetTriggerPayload, context_menu::ContextMenu, dialog::Dialog,
+        Alignment, ResourceId, WidgetDebugInfo, WidgetId, WidgetInstanceMode, WidgetPreset,
+        WidgetStatus, WidgetTriggerPayload, context_menu::ContextMenu, dialog::Dialog,
     },
     system_state::{AppBarEdge, MonitorId, WindowHandle, WindowIdentity, ZOrder},
 };
@@ -36,13 +41,36 @@ use crate::{
     widgets::{manager::WIDGET_MANAGER, webview::WidgetWebviewLabel},
 };
 
-static PENDING_TRIGGERS: LazyLock<SyncHashMap<WidgetWebviewLabel, WidgetTriggerPayload>> =
+/// A pending trigger and the toolbar popup switch generation it belongs to, if any.
+type PendingTrigger = (WidgetTriggerPayload, Option<u64>);
+
+static PENDING_TRIGGERS: LazyLock<SyncHashMap<WidgetWebviewLabel, PendingTrigger>> =
     LazyLock::new(SyncHashMap::new);
+static POPUP_SWITCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn native_blur_focus_changed(hwnd: isize, owner: isize) {
+    native_blur::on_focus_changed(hwnd, owner);
+}
+
+fn popup_request_is_current(generation: Option<u64>) -> bool {
+    generation.is_none_or(|value| value == POPUP_SWITCH_GENERATION.load(Ordering::Acquire))
+}
 
 fn trigger_widget_inner(
-    mut payload: WidgetTriggerPayload,
+    payload: WidgetTriggerPayload,
     owner_hwnd: Option<WindowHandle>,
 ) -> Result<()> {
+    trigger_widget_ordered(payload, owner_hwnd, None)
+}
+
+fn trigger_widget_ordered(
+    mut payload: WidgetTriggerPayload,
+    owner_hwnd: Option<WindowHandle>,
+    generation: Option<u64>,
+) -> Result<()> {
+    if !popup_request_is_current(generation) {
+        return Ok(());
+    }
     let state = FULL_STATE.load();
     if !state.is_widget_enabled(&payload.id) {
         return Err("Can't trigger a disabled widget".into());
@@ -59,6 +87,9 @@ fn trigger_widget_inner(
         monitor_id.as_deref(),
         payload.instance_id.as_ref(),
     );
+    if widget.preset == WidgetPreset::Popup {
+        native_blur::allow_popup_trigger(label.raw.clone(), generation);
+    }
 
     validate_instance_args(
         &widget.instances,
@@ -93,9 +124,15 @@ fn trigger_widget_inner(
     }
 
     let should_start_webview = PENDING_TRIGGERS.with_lock(|pending| -> Result<bool> {
+        // Checked under the pending lock: an older worker cannot overwrite (or be delivered after)
+        // a newer request for the same popup.
+        if !popup_request_is_current(generation) {
+            return Ok(false);
+        }
+
         if !WIDGET_MANAGER.is_ready(&label) {
             log::trace!("Trigger postponed, because widget instance is not ready: {label}");
-            pending.insert(label.clone(), payload);
+            pending.insert(label.clone(), (payload, generation));
             return Ok(true);
         }
 
@@ -119,7 +156,8 @@ fn trigger_widget_inner(
 fn flush_pending_trigger(label: &WidgetWebviewLabel) {
     PENDING_TRIGGERS.with_lock(|pending| {
         if WIDGET_MANAGER.is_ready(label)
-            && let Some(trigger) = pending.remove(label)
+            && let Some((trigger, generation)) = pending.remove(label)
+            && popup_request_is_current(generation)
         {
             log::info!("Emitting pending trigger for {label}");
             get_app_handle()
@@ -244,7 +282,8 @@ impl crate::tauri_handlers::Handlers {
             WIDGET_MANAGER.set_status(&label, status);
 
             if status == WidgetStatus::Ready
-                && let Some(trigger) = pending.remove(&label)
+                && let Some((trigger, generation)) = pending.remove(&label)
+                && popup_request_is_current(generation)
             {
                 log::info!("Emitting pending trigger for {label}");
                 get_app_handle().emit_to(&label.raw, SeelenEvent::WidgetTriggered, &trigger)?;
@@ -254,6 +293,63 @@ impl crate::tauri_handlers::Handlers {
     }
 
     pub fn trigger_widget(payload: WidgetTriggerPayload) -> Result<()> {
+        let toolbar = payload
+            .custom_args
+            .as_ref()
+            .and_then(|args| args.get("__seelenToolbarToggle"))
+            .is_some_and(|value| value.0.as_bool() == Some(true));
+        let coordinates_switch = RESOURCES
+            .widgets
+            .read_sync(&payload.id, |_, widget| {
+                widget.preset == WidgetPreset::Popup || widget.native_blur_switch == Some(true)
+            })
+            .unwrap_or(false);
+        if toolbar && coordinates_switch {
+            if !FULL_STATE.load().is_widget_enabled(&payload.id) {
+                return Err("Can't trigger a disabled widget".into());
+            }
+            let generation = POPUP_SWITCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::get_tokio_handle().spawn_blocking(move || {
+                if !popup_request_is_current(Some(generation)) {
+                    return;
+                }
+                let monitor = payload.monitor_id.as_ref().map(ToString::to_string);
+                let label = WidgetWebviewLabel::new(
+                    &payload.id,
+                    monitor.as_deref(),
+                    payload.instance_id.as_ref(),
+                );
+                let cold = !WIDGET_MANAGER.is_ready(&label);
+                get_app_handle()
+                    .run_on_main_thread(move || {
+                        if !popup_request_is_current(Some(generation)) {
+                            return;
+                        }
+                        native_blur::prepare_popup_switch(&payload.id);
+                        let close = if cold {
+                            native_blur::request_switch_close(&payload.id)
+                        } else {
+                            None
+                        };
+                        crate::get_tokio_handle().spawn(async move {
+                            if let Some(close) = close {
+                                // Release on native animation submission, or fall back if the outgoing
+                                // popup cannot produce a path. No UI/deployment lock is held here.
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(120),
+                                    close,
+                                )
+                                .await;
+                            }
+                            crate::get_tokio_handle().spawn_blocking(move || {
+                                trigger_widget_ordered(payload, None, Some(generation)).log_error();
+                            });
+                        });
+                    })
+                    .log_error();
+            });
+            return Ok(());
+        }
         trigger_widget_inner(payload, None)
     }
 
@@ -409,5 +505,18 @@ impl crate::tauri_handlers::Handlers {
         log::info!(target: &label.decoded, "Unregistering as Shell Bar");
 
         webview::unregister_app_bar(&webview)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_switch_keeps_only_latest_toolbar_trigger_and_preserves_other_triggers() {
+        let latest = POPUP_SWITCH_GENERATION.load(Ordering::Acquire);
+        assert!(popup_request_is_current(Some(latest)));
+        assert!(!popup_request_is_current(Some(latest.wrapping_add(1))));
+        assert!(popup_request_is_current(None));
     }
 }
